@@ -93,6 +93,24 @@ describe('automatic login after 401', () => {
         expect(new Headers(calls[2].init.headers).get('Authorization')).toBe('Bearer new-token')
     })
 
+    it('does not replay a split after its market closes during login', async () => {
+        let now = Date.parse('2026-10-12T16:24:59+08:00')
+        const { api, options, calls, controller, log, fetcher } = mockApi([
+            { body: market }, { body: {}, status: 401 }, { body: { accessToken: 'new-token' } }, { body: emptyClaims },
+        ], config({ once: true }))
+        const respond = fetcher.getMockImplementation()!
+        fetcher.mockImplementation(async (input, init) => {
+            if (new URL(String(input)).pathname.endsWith('/auth/login')) now += 1000
+            return respond(input, init)
+        })
+        const wait = vi.fn(async () => { throw new Error('Startup should not wait') })
+        await expect(runBot(options, api, controller.signal, log, { now: () => now, wait })).rejects.toThrow('本轮存在失败')
+        expect(calls.map(({ url }) => url.pathname)).toEqual([
+            '/api/prediction/getMarketDetail', '/api/prediction/createSplitOrders', '/api/auth/login', '/api/prediction/getClaimableMarkets',
+        ])
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('不在目标市场的下单窗口'), 'error')
+    })
+
     it('refreshes on a later claim page without restarting pagination or reordering claims', async () => {
         const { api, calls } = mockApi([
             { body: { items: [{ id: 'market-a' }], pageInfo: { hasNextPage: true } } },
@@ -128,7 +146,7 @@ describe('automatic login after 401', () => {
     })
 
     it('keeps the scheduled bot alive after login failure and recovers on the next round', async () => {
-        let now = Date.parse('2026-10-12T16:19:00+08:00')
+        let now = Date.parse('2026-10-12T16:22:00+08:00')
         vi.spyOn(Date, 'now').mockImplementation(() => now)
         const { api, options, calls, controller, log } = mockApi([
             { body: {}, status: 401 }, { body: {}, status: 401 },

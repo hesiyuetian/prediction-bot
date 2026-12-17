@@ -33,13 +33,13 @@ export const HELP = `每 5 分钟拆分下单并领取已结算市场。
   --wallet-id       钱包 ID；PREDICTION_WALLET_ID
   --amount          每轮下单数量，必须 > 0；PREDICTION_AMOUNT
   --stop-price      止损价，必须在 0 和 1 之间；PREDICTION_STOP_PRICE
-  --slug            btc-updown-5m- 自动计算下一个市场；也支持完整起始 slug；PREDICTION_SLUG
+  --slug            btc-updown-5m- 自动计算当前市场；完整起始 slug 指定最早市场；PREDICTION_SLUG
   --project-id      领取项目；PREDICTION_PROJECT_ID，默认 ${DEFAULT_PROJECT_ID}
   --once            只执行一轮
   --dry-run         读取接口并打印计划，不发送拆分或领取 POST
   --help            显示帮助
 
-启动后立即购买下一个 5 分钟市场；之后每个区间开始时买下一区间（每小时 00、05、10、15、20、25…分）；Ctrl+C 停止。
+购买当前 5 分钟市场，开盘满 30 秒后才下单；之后每轮在各区间开盘后 30 秒执行。Ctrl+C 停止。
 推荐通过 .env 或环境变量传入 token、邮箱和密码。`
 
 export function parseConfig(args: string[], env: NodeJS.ProcessEnv = process.env): PredictionConfig | null {
@@ -85,7 +85,7 @@ export function parseConfig(args: string[], env: NodeJS.ProcessEnv = process.env
     }
     const slug = required('slug', 'PREDICTION_SLUG')
     const match = /^(btc-updown-5m-)(\d+)?$/.exec(slug)
-    // 只给前缀时用当前区间作为起点，下一个区间就是首次目标市场。
+    // 只给前缀时用当前区间作为最早的目标市场。
     const timestamp = match?.[2] === undefined
         ? Math.floor(Date.now() / (INTERVAL_SECONDS * 1000)) * INTERVAL_SECONDS
         : Number(match[2])
@@ -99,7 +99,7 @@ export function parseConfig(args: string[], env: NodeJS.ProcessEnv = process.env
         email: email || undefined, password: password || undefined,
         walletId: required('wallet-id', 'PREDICTION_WALLET_ID'),
         projectId: String(values['project-id'] ?? env.PREDICTION_PROJECT_ID ?? DEFAULT_PROJECT_ID).trim() || DEFAULT_PROJECT_ID,
-        amount, stopPrice, slugPrefix: match[1], firstTimestamp: timestamp + INTERVAL_SECONDS,
+        amount, stopPrice, slugPrefix: match[1], firstTimestamp: timestamp,
         once: values.once ?? false, dryRun: values['dry-run'] ?? false,
     }
 }

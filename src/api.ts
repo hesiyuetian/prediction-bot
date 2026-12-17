@@ -20,8 +20,8 @@ export function createPredictionApi(config: PredictionConfig, signal: AbortSigna
             }
             return { id: data.id as string, clobTokenIds: tokenIds as string[] }
         },
-        async split(marketId: string) {
-            await request('createSplitOrders', { marketId, walletIds: [config.walletId], amount: config.amount, createStopOrder: true, stopPrice: config.stopPrice })
+        async split(marketId: string, beforeSend?: () => void) {
+            await request('createSplitOrders', { marketId, walletIds: [config.walletId], amount: config.amount, createStopOrder: true, stopPrice: config.stopPrice }, undefined, beforeSend)
         },
         async getClaimableMarketIds() {
             const marketIds = new Set<string>()

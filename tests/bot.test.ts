@@ -39,8 +39,8 @@ const stubApi = (): PredictionApi => ({
 afterEach(() => vi.restoreAllMocks())
 
 describe('prediction bot configuration', () => {
-    it('uses the next 300-second market and keeps stopPrice as a string', () => {
-        expect(config()).toMatchObject({ firstTimestamp: 1791787800, stopPrice: '0.1', amount: 10,
+    it('uses the configured starting market and keeps stopPrice as a string', () => {
+        expect(config()).toMatchObject({ firstTimestamp: 1791787500, stopPrice: '0.1', amount: 10,
             authorization: 'Bearer test-token', baseUrl: 'https://example.invalid/api', projectId: DEFAULT_PROJECT_ID })
     })
 
@@ -75,23 +75,23 @@ describe('automatic market slug', () => {
     }
 
     it.each([
-        ['2026-10-13T16:22:00+08:00', '2026-10-13T16:25:00+08:00'],
-        ['2026-10-13T16:24:59.999+08:00', '2026-10-13T16:25:00+08:00'],
-        ['2026-10-13T16:25:00+08:00', '2026-10-13T16:30:00+08:00'],
-        ['2026-10-13T16:59:59.999+08:00', '2026-10-13T17:00:00+08:00'],
-        ['2026-10-13T23:59:59.999+08:00', '2026-10-14T00:00:00+08:00'],
-    ])('calculates the next interval at %s as %s from a prefix-only environment value', (started, target) => {
+        ['2026-10-13T16:22:00+08:00', '2026-10-13T16:20:00+08:00'],
+        ['2026-10-13T16:24:59.999+08:00', '2026-10-13T16:20:00+08:00'],
+        ['2026-10-13T16:25:00+08:00', '2026-10-13T16:25:00+08:00'],
+        ['2026-10-13T16:59:59.999+08:00', '2026-10-13T16:55:00+08:00'],
+        ['2026-10-13T23:59:59.999+08:00', '2026-10-13T23:55:00+08:00'],
+    ])('calculates the current interval at %s as %s from a prefix-only environment value', (started, target) => {
         vi.spyOn(Date, 'now').mockReturnValue(Date.parse(started))
         expect(parseConfig([], env)).toMatchObject({ slugPrefix: 'btc-updown-5m-', firstTimestamp: Date.parse(target) / 1000 })
     })
 
     it('accepts a prefix from CLI and preserves complete-slug overrides', () => {
         vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-13T16:22:00+08:00'))
-        expect(parseConfig(['--slug', 'btc-updown-5m-'], { ...env, PREDICTION_SLUG: initialSlug })?.firstTimestamp).toBe(Date.parse('2026-10-13T16:25:00+08:00') / 1000)
-        expect(parseConfig(['--slug', initialSlug], env)?.firstTimestamp).toBe(1791787800)
+        expect(parseConfig(['--slug', 'btc-updown-5m-'], { ...env, PREDICTION_SLUG: initialSlug })?.firstTimestamp).toBe(Date.parse('2026-10-13T16:20:00+08:00') / 1000)
+        expect(parseConfig(['--slug', initialSlug], env)?.firstTimestamp).toBe(1791787500)
     })
 
-    it('buys immediately from a prefix and advances to the next market at each interval boundary', async () => {
+    it('buys the active market immediately from a prefix and then runs 30 seconds into each interval', async () => {
         let now = Date.parse('2026-10-13T16:22:00+08:00')
         vi.spyOn(Date, 'now').mockImplementation(() => now)
         const options = parseConfig([], env)!
@@ -102,12 +102,12 @@ describe('automatic market slug', () => {
         let waits = 0
         const wait = vi.fn(async (ms: number) => { now += ms; if (++waits === 2) controller.abort() })
         await expect(runBot(options, api, controller.signal, vi.fn(), { now: () => now, wait })).rejects.toThrow()
-        expect(orderTimes).toEqual([Date.parse('2026-10-13T16:22:00+08:00'), Date.parse('2026-10-13T16:25:00+08:00')])
+        expect(orderTimes).toEqual([Date.parse('2026-10-13T16:22:00+08:00'), Date.parse('2026-10-13T16:25:30+08:00')])
         expect(vi.mocked(api.getMarket).mock.calls.map(([slug]) => slug)).toEqual([
+            `btc-updown-5m-${Date.parse('2026-10-13T16:20:00+08:00') / 1000}`,
             `btc-updown-5m-${Date.parse('2026-10-13T16:25:00+08:00') / 1000}`,
-            `btc-updown-5m-${Date.parse('2026-10-13T16:30:00+08:00') / 1000}`,
         ])
-        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([180_000, 300_000])
+        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([210_000, 300_000])
     })
 
     it('recalculates the target at execution if startup crosses an interval boundary', async () => {
@@ -115,11 +115,11 @@ describe('automatic market slug', () => {
         vi.spyOn(Date, 'now').mockReturnValue(parsedAt)
         const options = parseConfig(['--once'], env)!
         const api = stubApi()
-        const startedAt = Date.parse('2026-10-13T16:25:00+08:00')
-        const wait = vi.fn(async () => { throw new Error('Startup should not wait') })
-        await runBot(options, api, new AbortController().signal, vi.fn(), { now: () => startedAt, wait })
-        expect(wait).not.toHaveBeenCalled()
-        expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(`btc-updown-5m-${Date.parse('2026-10-13T16:30:00+08:00') / 1000}`)
+        let now = Date.parse('2026-10-13T16:25:00+08:00')
+        const wait = vi.fn(async (ms: number) => { now += ms })
+        await runBot(options, api, new AbortController().signal, vi.fn(), { now: () => now, wait })
+        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([30_000])
+        expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(`btc-updown-5m-${Date.parse('2026-10-13T16:25:00+08:00') / 1000}`)
         expect(api.split).toHaveBeenCalledOnce()
     })
 })
@@ -224,79 +224,83 @@ const slugAt = (time: string) => `btc-updown-5m-${at(time) / 1000}`
 
 describe('prediction schedule', () => {
     it.each([
-        ['16:19:00', '16:20:00'],
-        ['16:22:00', '16:25:00'],
-        ['16:24:00', '16:25:00'],
-        ['16:24:59.999', '16:25:00'],
-        ['16:25:00', '16:30:00'],
-        ['16:25:59', '16:30:00'],
-        ['16:20:00', '16:25:00'],
-        ['16:21:00', '16:25:00'],
-        ['16:21:01', '16:25:00'],
-        ['16:59:30', '17:00:00'],
-        ['23:59:59.999', '00:00:00'],
-    ])('starts at %s and immediately buys the next %s market', async (started, marketTime) => {
+        ['16:19:00', '16:15:00', '16:19:00'],
+        ['16:20:00', '16:20:00', '16:20:30'],
+        ['16:20:15', '16:20:00', '16:20:30'],
+        ['16:20:29.999', '16:20:00', '16:20:30'],
+        ['16:20:30', '16:20:00', '16:20:30'],
+        ['16:22:00', '16:20:00', '16:22:00'],
+        ['16:24:59.999', '16:20:00', '16:24:59.999'],
+        ['16:25:00', '16:25:00', '16:25:30'],
+        ['16:25:59', '16:25:00', '16:25:59'],
+        ['16:59:30', '16:55:00', '16:59:30'],
+        ['23:59:59.999', '23:55:00', '23:59:59.999'],
+    ])('starts at %s and buys the current %s market at %s', async (started, marketTime, orderTime) => {
         const api = stubApi()
         const controller = new AbortController()
-        const now = at(started)
+        let now = at(started)
         const log = vi.fn()
-        const wait = vi.fn(async () => { throw new Error('Startup should not wait') })
-        api.split = vi.fn(async () => { expect(now).toBe(at(started)) })
+        const wait = vi.fn(async (ms: number) => {
+            expect(api.getMarket).not.toHaveBeenCalled()
+            now += ms
+        })
+        api.split = vi.fn(async () => { expect(now).toBe(at(orderTime)) })
         await runBot(config({ once: true }), api, controller.signal, log, { now: () => now, wait })
-        const targetSlug = marketTime === '00:00:00' ? `btc-updown-5m-${Date.parse('2026-10-13T00:00:00+08:00') / 1000}` : slugAt(marketTime)
-        expect(wait).not.toHaveBeenCalled()
+        const targetSlug = slugAt(marketTime)
+        const delay = at(orderTime) - at(started)
+        expect(wait.mock.calls.map(([ms]) => ms)).toEqual(delay > 0 ? [delay] : [])
         expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(targetSlug)
-        expect(api.split).toHaveBeenCalledExactlyOnceWith('market-id')
+        expect(api.split).toHaveBeenCalledExactlyOnceWith('market-id', expect.any(Function))
         expect(log.mock.calls.flat().join(' ')).toContain(`当前 slug=${targetSlug}`)
     })
 
-    it('waits until the interval preceding a future configured target market', async () => {
+    it('waits until 30 seconds after a future configured target market opens', async () => {
         const api = stubApi()
         const controller = new AbortController()
         let now = at('16:19:00')
-        expect(getFirstRunAt(now, at('16:30:00') / 1000)).toBe(at('16:25:00'))
+        expect(getFirstRunAt(now, at('16:30:00') / 1000)).toBe(at('16:30:30'))
         const wait = vi.fn(async (ms: number) => {
             expect(api.split).not.toHaveBeenCalled()
             now += ms
         })
-        api.split = vi.fn(async () => { expect(now).toBe(at('16:25:00')) })
+        api.split = vi.fn(async () => { expect(now).toBe(at('16:30:30')) })
         await runBot(config({ once: true, firstTimestamp: at('16:30:00') / 1000 }), api, controller.signal, vi.fn(), { now: () => now, wait })
-        expect(wait).toHaveBeenCalledExactlyOnceWith(360_000, controller.signal)
+        expect(wait).toHaveBeenCalledExactlyOnceWith(690_000, controller.signal)
         expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(slugAt('16:30:00'))
     })
 
-    it('orders immediately, then aligns subsequent rounds to interval boundaries despite request duration', async () => {
+    it('keeps the next 30-second slot when the prior round ends after the interval boundary', async () => {
         const api = stubApi()
         const controller = new AbortController()
-        let now = at('16:19:00')
+        let now = at('16:24:55')
         let waits = 0
         const orderTimes: number[] = []
         api.split = vi.fn(async () => { orderTimes.push(now); now += 25_000 })
         const wait = vi.fn(async (ms: number) => { now += ms; if (++waits === 2) controller.abort() })
         await expect(runBot(config(), api, controller.signal, vi.fn(), { now: () => now, wait })).rejects.toThrow()
         expect(vi.mocked(api.getMarket).mock.calls.map(([slug]) => slug)).toEqual([slugAt('16:20:00'), slugAt('16:25:00')])
-        expect(orderTimes).toEqual([at('16:19:00'), at('16:20:00')])
-        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([35_000, 275_000])
+        expect(orderTimes).toEqual([at('16:24:55'), at('16:25:30')])
+        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([10_000, 275_000])
     })
 
-    it('buys the next interval once when starting exactly at an interval boundary', async () => {
+    it('buys each active market once when starting exactly at the 30-second mark', async () => {
         const api = stubApi()
         const controller = new AbortController()
-        let now = at('16:25:00')
+        let now = at('16:25:30')
         let waits = 0
         const orderTimes: number[] = []
         api.split = vi.fn(async () => { orderTimes.push(now) })
         const wait = vi.fn(async (ms: number) => { now += ms; if (++waits === 2) controller.abort() })
         await expect(runBot(config(), api, controller.signal, vi.fn(), { now: () => now, wait })).rejects.toThrow()
-        expect(orderTimes).toEqual([at('16:25:00'), at('16:30:00')])
-        expect(vi.mocked(api.getMarket).mock.calls.map(([slug]) => slug)).toEqual([slugAt('16:30:00'), slugAt('16:35:00')])
+        expect(orderTimes).toEqual([at('16:25:30'), at('16:30:30')])
+        expect(vi.mocked(api.getMarket).mock.calls.map(([slug]) => slug)).toEqual([slugAt('16:25:00'), slugAt('16:30:00')])
         expect(wait.mock.calls.map(([ms]) => ms)).toEqual([300_000, 300_000])
     })
 
     it('skips missed execution times instead of submitting overlapping catch-up orders', async () => {
         const api = stubApi()
         const controller = new AbortController()
-        let now = at('16:19:00')
+        let now = at('16:20:30')
         let waits = 0
         api.split = vi.fn(async () => { now += 650_000 })
         const wait = vi.fn(async (ms: number) => { now += ms; if (++waits === 2) controller.abort() })
@@ -308,7 +312,7 @@ describe('prediction schedule', () => {
 
     it('once executes immediately and exits with an error if the round fails', async () => {
         const api = stubApi()
-        let now = at('16:19:00')
+        let now = at('16:22:00')
         api.split = vi.fn(async () => { throw new Error('split failed') })
         const wait = vi.fn(async (ms: number) => { now += ms })
         await expect(runBot(config({ once: true }), api, new AbortController().signal, vi.fn(), { now: () => now, wait })).rejects.toThrow('本轮存在失败')
@@ -317,18 +321,21 @@ describe('prediction schedule', () => {
         expect(wait).not.toHaveBeenCalled()
     })
 
-    it('selects the next market after a late timer wake-up and skips older markets', async () => {
+    it('selects the active market after a late wake-up and waits if its first 30 seconds have not elapsed', async () => {
         const api = stubApi()
         const controller = new AbortController()
-        let now = at('16:19:00')
+        let now = at('16:22:00')
         let waits = 0
-        const wait = vi.fn(async () => {
-            now = at('16:31:10')
-            if (++waits === 2) controller.abort()
+        const orderTimes: number[] = []
+        api.split = vi.fn(async () => { orderTimes.push(now) })
+        const wait = vi.fn(async (ms: number) => {
+            now = ++waits === 1 ? at('16:35:10') : now + ms
+            if (waits === 3) controller.abort()
         })
         const log = vi.fn()
         await expect(runBot(config(), api, controller.signal, log, { now: () => now, wait })).rejects.toThrow()
         expect(vi.mocked(api.getMarket).mock.calls.map(([slug]) => slug)).toEqual([slugAt('16:20:00'), slugAt('16:35:00')])
+        expect(orderTimes).toEqual([at('16:22:00'), at('16:35:30')])
         expect(log.mock.calls.flat().join(' ')).toContain('跳过 2 个')
     })
 
@@ -344,24 +351,24 @@ describe('prediction schedule', () => {
     it('does not order early if the system clock moves backward while waiting', async () => {
         const api = stubApi()
         const controller = new AbortController()
-        let now = at('16:19:00')
+        let now = at('16:25:00')
         let waits = 0
-        const wait = vi.fn(async (_ms: number) => { now = at(++waits === 1 ? '16:19:30' : '16:20:00') })
+        const wait = vi.fn(async (_ms: number) => { now = at(++waits === 1 ? '16:24:30' : '16:25:30') })
         await runBot(config({ once: true, firstTimestamp: at('16:25:00') / 1000 }), api, controller.signal, vi.fn(), { now: () => now, wait })
-        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([60_000, 30_000])
+        expect(wait.mock.calls.map(([ms]) => ms)).toEqual([30_000, 60_000])
         expect(api.split).toHaveBeenCalledOnce()
     })
 
-    it('skips a split if market lookup finishes after the target market starts and still checks claims', async () => {
+    it.each(['16:20:29.999', '16:25:00'])('skips a split if market lookup finishes outside the buying window at %s and still checks claims', async finishedAt => {
         const api = stubApi()
         let now = at('16:24:59')
         const log = vi.fn()
-        api.getMarket = vi.fn(async () => { now = at('16:25:00'); return { id: 'market-id', clobTokenIds: tokenIds } })
+        api.getMarket = vi.fn(async () => { now = at(finishedAt); return { id: 'market-id', clobTokenIds: tokenIds } })
         await expect(runBot(config({ once: true }), api, new AbortController().signal, log, { now: () => now, wait: vi.fn() })).rejects.toThrow('本轮存在失败')
-        expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(slugAt('16:25:00'))
+        expect(api.getMarket).toHaveBeenCalledExactlyOnceWith(slugAt('16:20:00'))
         expect(api.split).not.toHaveBeenCalled()
         expect(api.getClaimableMarketIds).toHaveBeenCalledOnce()
-        expect(log.mock.calls.flat().join(' ')).toContain('目标市场已开始')
+        expect(log.mock.calls.flat().join(' ')).toContain('不在目标市场的下单窗口')
     })
 
     it('prints the current slug before sending the split order', async () => {
@@ -388,7 +395,7 @@ describe('prediction running statistics', () => {
             { body: market }, { body: { success: true } }, { body: page([]) },
         ])
         const log = vi.fn()
-        let now = at('16:19:00')
+        let now = at('16:22:00')
         let waits = 0
         const wait = async (ms: number) => { now += ms; if (++waits === 2) controller.abort() }
         await expect(runBot(config(), api, controller.signal, log, { now: () => now, wait })).rejects.toThrow()
@@ -455,7 +462,7 @@ describe('prediction running statistics', () => {
         const api = stubApi()
         const controller = new AbortController()
         const log = vi.fn()
-        let now = at('16:19:00')
+        let now = at('16:22:00')
         let waits = 0
         api.split = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('split failed')).mockResolvedValueOnce(undefined)
         api.getClaimableMarketIds = vi.fn().mockResolvedValueOnce(['claim-a']).mockResolvedValueOnce(['claim-a', 'claim-b']).mockResolvedValueOnce(['claim-c'])

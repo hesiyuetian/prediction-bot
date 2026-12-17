@@ -125,10 +125,11 @@ export function createAuthenticatedRequest(config: PredictionConfig, signal: Abo
         finally { loginPromise = undefined }
     }
 
-    return async (path: string, body?: Record<string, unknown>, query?: Record<string, string | number>) => {
+    return async (path: string, body?: Record<string, unknown>, query?: Record<string, string | number>, beforeSend?: () => void) => {
         if (needsLogin) await relogin()
         const tokenUsed = config.authorization
         let data: Record<string, any>
+        beforeSend?.()
         try { data = await send(`prediction/${path}`, body, query) }
         catch (error) {
             if (!(error instanceof AuthorizationError) || error.status !== 401) throw error
@@ -143,6 +144,7 @@ export function createAuthenticatedRequest(config: PredictionConfig, signal: Abo
                 throw loginError
             }
             // 只重试明确被 401 拒绝的请求一次；不会重试超时或结果未知的订单。
+            beforeSend?.()
             try { data = await send(`prediction/${path}`, body, query) }
             catch (retryError) {
                 if (retryError instanceof AuthorizationError && retryError.status === 401) {

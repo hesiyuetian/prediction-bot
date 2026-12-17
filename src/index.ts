@@ -22,7 +22,7 @@ try {
             if (level === 'error') console.error(output)
             else console.log(output)
         }
-        log('调度规则：启动后立即买下一个 5 分钟市场，之后每个区间开始时买下一区间；旧的起始市场自动跳过已错过的区间')
+        log('调度规则：购买当前 5 分钟市场；启动时若已开盘满 30 秒则立即尝试，之后每个市场在开盘后 30 秒执行')
         await runBot(config, createPredictionApi(config, controller.signal, undefined, log), controller.signal, log)
     }
 } catch (error) {

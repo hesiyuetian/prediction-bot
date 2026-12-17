@@ -2,6 +2,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AuthorizationError, formatError, redact, type PredictionApi } from './api.ts';
 import { INTERVAL_SECONDS, type PredictionConfig } from './config.ts';
 
+const intervalMs = INTERVAL_SECONDS * 1000;
+const orderDelayMs = 30_000;
+const getMarketStart = (nowMs: number) => Math.floor(nowMs / intervalMs) * intervalMs;
+
 type Log = (message: string, level?: 'info' | 'error') => void;
 
 type RunStatistics = {
@@ -18,7 +22,7 @@ const createRunStatistics = (): RunStatistics => ({
     claimedMarketIds: new Set(),
 });
 
-export async function runCycle(config: PredictionConfig, slug: string, api: PredictionApi, signal: AbortSignal, log: Log, statistics: RunStatistics = createRunStatistics(), orderDeadline?: { timestamp: number; now: () => number }): Promise<boolean> {
+export async function runCycle(config: PredictionConfig, slug: string, api: PredictionApi, signal: AbortSignal, log: Log, statistics: RunStatistics = createRunStatistics(), checkOrderWindow?: () => void): Promise<boolean> {
     let succeeded = true;
     const logStatistics = () => log(`累计统计：累计下单 ${statistics.successfulOrders} 笔，累计领取 ${statistics.claimedMarketIds.size} 个市场，累计下单失败 ${statistics.failedOrderRequests} 笔`);
     const onError = (phase: string, error: unknown, orderNumber?: number) => {
@@ -35,16 +39,14 @@ export async function runCycle(config: PredictionConfig, slug: string, api: Pred
     try {
         const market = await api.getMarket(slug);
         signal.throwIfAborted();
-        if (orderDeadline && orderDeadline.now() >= orderDeadline.timestamp) {
-            throw new Error('目标市场已开始，跳过该市场下单，等待后续轮次');
-        }
+        checkOrderWindow?.();
         // log(`marketId=${market.id} clobTokenIds=${JSON.stringify(market.clobTokenIds)}`);
         if (config.dryRun) {
             log(`计划 POST createSplitOrders ${JSON.stringify({ marketId: market.id, walletIds: [config.walletId], amount: config.amount, createStopOrder: true, stopPrice: config.stopPrice })}`);
         } else {
             orderNumber = ++statistics.orderAttempts;
             log(`正在下单：当前 slug=${slug}，第 ${orderNumber} 次下单，marketId=${market.id}，amount=${config.amount}，stopPrice=${config.stopPrice}`);
-            await api.split(market.id);
+            await api.split(market.id, checkOrderWindow);
             statistics.successfulOrders++;
             log(`拆分订单创建成功：当前 slug=${slug}，第 ${orderNumber} 次下单，累计下单 ${statistics.successfulOrders} 笔`);
         }
@@ -78,10 +80,10 @@ const systemClock = {
     wait: (ms: number, signal: AbortSignal) => sleep(ms, undefined, { signal }),
 };
 
-/** 启动后立即买下一区间；未来的最早市场要等到它的前一个区间开始。 */
+/** 首轮买当前市场；开盘不足 30 秒或指定未来市场时等待。 */
 export function getFirstRunAt(nowMs: number, firstTimestamp: number): number {
-    const intervalMs = INTERVAL_SECONDS * 1000;
-    return Math.max(nowMs, firstTimestamp * 1000 - intervalMs);
+    const marketStart = Math.max(getMarketStart(nowMs), firstTimestamp * 1000);
+    return Math.max(nowMs, marketStart + orderDelayMs);
 }
 
 const scheduledTime = new Intl.DateTimeFormat('zh-CN', {
@@ -96,34 +98,45 @@ const scheduledTime = new Intl.DateTimeFormat('zh-CN', {
 });
 
 export async function runBot(config: PredictionConfig, api: PredictionApi, signal: AbortSignal, log: Log, clock: { now: () => number; wait: (ms: number, signal: AbortSignal) => Promise<void> } = systemClock): Promise<void> {
-    const intervalMs = INTERVAL_SECONDS * 1000;
     const statistics = createRunStatistics();
     let runAt = getFirstRunAt(clock.now(), config.firstTimestamp);
     while (!signal.aborted) {
         const delay = runAt - clock.now();
         if (delay > 0) {
-            const nextSlug = `${config.slugPrefix}${(Math.floor(runAt / intervalMs) + 1) * INTERVAL_SECONDS}`;
+            const nextSlug = `${config.slugPrefix}${getMarketStart(runAt) / 1000}`;
             log(`下次下单（北京时间）：${scheduledTime.format(runAt)}；slug=${nextSlug}；等待 ${Math.ceil(delay / 1000)} 秒`);
             await clock.wait(delay, signal);
         }
         signal.throwIfAborted();
         // 系统时钟回拨或提前唤醒时继续等待，不能提前下单。
-        if (clock.now() < runAt) continue;
-        const intervalStart = Math.floor(clock.now() / intervalMs) * intervalMs;
-        const missed = (intervalStart - Math.floor(runAt / intervalMs) * intervalMs) / intervalMs;
+        const now = clock.now();
+        if (now < runAt) continue;
+        const marketStart = getMarketStart(now);
+        const missed = (marketStart - getMarketStart(runAt)) / intervalMs;
         if (missed > 0) {
             log(`定时任务唤醒延迟，跳过 ${missed} 个已错过的执行时点`);
         }
-        const marketStartsAt = intervalStart + intervalMs;
-        const slug = `${config.slugPrefix}${marketStartsAt / 1000}`;
-        const succeeded = await runCycle(config, slug, api, signal, log, statistics, { timestamp: marketStartsAt, now: () => clock.now() });
+        const orderOpensAt = marketStart + orderDelayMs;
+        if (now < orderOpensAt) {
+            runAt = orderOpensAt;
+            continue;
+        }
+        const marketEndsAt = marketStart + intervalMs;
+        const slug = `${config.slugPrefix}${marketStart / 1000}`;
+        const checkOrderWindow = () => {
+            const sendAt = clock.now();
+            if (sendAt < orderOpensAt || sendAt >= marketEndsAt) {
+                throw new Error('当前时间不在目标市场的下单窗口，跳过下单');
+            }
+        };
+        const succeeded = await runCycle(config, slug, api, signal, log, statistics, checkOrderWindow);
         if (config.once) {
             if (!succeeded) throw new Error('本轮存在失败，详见日志');
             return;
         }
-        // 后续对齐每个区间起点；当前区间买下一区间，各轮串行，不补单。
-        const next = Math.max(intervalStart + intervalMs, (Math.floor(clock.now() / intervalMs) + 1) * intervalMs);
-        if (next > intervalStart + intervalMs) log(`本轮耗时过长，跳过 ${(next - intervalStart) / intervalMs - 1} 个已错过的执行时点`);
-        runAt = next;
+        // 各轮串行，下一轮取尚未经过的开盘后 30 秒时点。
+        const nextMarketStart = Math.max(marketEndsAt, Math.ceil((clock.now() - orderDelayMs) / intervalMs) * intervalMs);
+        if (nextMarketStart > marketEndsAt) log(`本轮耗时过长，跳过 ${(nextMarketStart - marketEndsAt) / intervalMs} 个已错过的执行时点`);
+        runAt = nextMarketStart + orderDelayMs;
     }
 }
