@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AuthorizationError, formatError, redact, type PredictionApi } from './api.ts';
+import { AuthorizationError, CLAIM_ORDERS_PATH, MAX_CLAIM_MARKETS_PER_BATCH, formatError, redact, type PredictionApi } from './api.ts';
 import { INTERVAL_SECONDS, type PredictionConfig } from './config.ts';
 
 const intervalMs = INTERVAL_SECONDS * 1000;
@@ -61,13 +61,21 @@ export async function runCycle(config: PredictionConfig, slug: string, api: Pred
         signal.throwIfAborted();
         if (marketIds.length === 0) {
             log('暂无可领取市场');
-        } else if (config.dryRun) {
-            log(`计划 POST createWalletClaimOrders ${JSON.stringify({ marketIds, walletId: config.walletId })}`);
-        } else {
-            await api.claim(marketIds);
-            for (const marketId of marketIds) statistics.claimedMarketIds.add(marketId);
-            log(`领取订单创建成功：${marketIds.length} 个市场`);
-            logStatistics();
+        }
+        for (let offset = 0; offset < marketIds.length; offset += MAX_CLAIM_MARKETS_PER_BATCH) {
+            signal.throwIfAborted();
+            const batch = marketIds.slice(offset, offset + MAX_CLAIM_MARKETS_PER_BATCH);
+            if (config.dryRun) {
+                log(`计划 POST ${CLAIM_ORDERS_PATH} ${JSON.stringify({ marketIds: batch, walletId: config.walletId })}`);
+                continue;
+            }
+            const { submittedMarketIds, skipped } = await api.claim(batch);
+            if (skipped.length > 0) log(`领取跳过 ${skipped.length} 个市场：${JSON.stringify(skipped)}`);
+            if (submittedMarketIds.length > 0) {
+                for (const marketId of submittedMarketIds) statistics.claimedMarketIds.add(marketId);
+                log(`领取订单创建成功：${submittedMarketIds.length} 个市场`);
+                logStatistics();
+            }
         }
     } catch (error) {
         onError('领取', error);

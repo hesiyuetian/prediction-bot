@@ -11,6 +11,9 @@ const tokenIds = [
 ]
 const market = { id: 'market-id', clobTokenIds: JSON.stringify(tokenIds) }
 const page = (ids: string[], hasNextPage = false) => ({ items: ids.map(id => ({ id })), pageInfo: { hasNextPage } })
+const claimResult = (submittedMarketIds: string[], skipped: Array<{ marketId: string; reason: string }> = []) => ({
+    success: true, submittedMarketIds, skipped,
+})
 
 function config(overrides: Partial<PredictionConfig> = {}): PredictionConfig {
     return { ...parseConfig([
@@ -33,7 +36,7 @@ function mockApi(responses: Array<{ body: unknown; status?: number; raw?: string
 
 const stubApi = (): PredictionApi => ({
     getMarket: vi.fn(async () => ({ id: 'market-id', clobTokenIds: tokenIds })),
-    split: vi.fn(async () => {}), getClaimableMarketIds: vi.fn(async () => []), claim: vi.fn(async () => {}),
+    split: vi.fn(async () => {}), getClaimableMarketIds: vi.fn(async () => []), claim: vi.fn(async marketIds => claimResult(marketIds)),
 })
 
 afterEach(() => vi.restoreAllMocks())
@@ -129,7 +132,7 @@ describe('prediction API workflow', () => {
         const { api, calls, controller } = mockApi([
             { body: market }, { body: { success: true } },
             { body: page(['claim-a', 'claim-b'], true) }, { body: page(['claim-b', 'claim-c']) },
-            { body: { success: true } },
+            { body: claimResult(['claim-a', 'claim-b', 'claim-c']) },
         ])
         const log = vi.fn()
         const lookup = vi.spyOn(api, 'getMarket')
@@ -137,7 +140,7 @@ describe('prediction API workflow', () => {
         expect(calls.map(({ url, init }) => [init.method, url.pathname])).toEqual([
             ['GET', '/api/prediction/getMarketDetail'], ['POST', '/api/prediction/createSplitOrders'],
             ['GET', '/api/prediction/getClaimableMarkets'], ['GET', '/api/prediction/getClaimableMarkets'],
-            ['POST', '/api/prediction/createWalletClaimOrders'],
+            ['POST', '/api/prediction/createClaimOrders'],
         ])
         expect(calls[0].url.searchParams.get('slug')).toBe(firstSlug)
         expect(calls.every(({ init }) => new Headers(init.headers).get('Authorization') === 'Bearer test-token')).toBe(true)
@@ -161,7 +164,7 @@ describe('prediction API workflow', () => {
         expect(await runCycle(options, firstSlug, api, controller.signal, log)).toBe(true)
         expect(calls.every(({ init }) => init.method === 'GET')).toBe(true)
         expect(log.mock.calls.flat().join(' ')).toContain('createSplitOrders')
-        expect(log.mock.calls.flat().join(' ')).toContain('createWalletClaimOrders')
+        expect(log.mock.calls.flat().join(' ')).toContain('createClaimOrders')
     })
 
     it('reports success=false, redacts echoed credentials, does not retry, and still checks claims', async () => {
@@ -179,7 +182,7 @@ describe('prediction API workflow', () => {
         expect(logs).not.toContain('reflected-token')
     })
 
-    it.each([{ success: false }, {}])('rejects unsuccessful or ambiguous claim responses', async body => {
+    it.each([{ success: false }, {}, { success: true }, claimResult(['unexpected-market'])])('rejects unsuccessful or ambiguous claim responses', async body => {
         const { api } = mockApi([{ body }])
         await expect(api.claim(['claim-a'])).rejects.toThrow()
     })
@@ -206,7 +209,7 @@ describe('prediction API workflow', () => {
     it('does not submit partial claims when a later page is invalid', async () => {
         const { api, calls, controller } = mockApi([{ body: market }, { body: { success: true } }, { body: page(['claim-a'], true) }, { body: {} }])
         expect(await runCycle(config(), firstSlug, api, controller.signal, vi.fn())).toBe(false)
-        expect(calls.some(({ url }) => url.pathname.endsWith('createWalletClaimOrders'))).toBe(false)
+        expect(calls.some(({ url }) => url.pathname.endsWith('createClaimOrders'))).toBe(false)
     })
 
     it('does not create an order after receiving a stop signal during market lookup', async () => {
@@ -391,7 +394,7 @@ describe('prediction running statistics', () => {
         { body: {} },
     ])('logs a failed split, still claims history, and succeeds on the next scheduled market: %j', async failedResponse => {
         const { api, calls, controller } = mockApi([
-            { body: market }, failedResponse, { body: page(['claim-a']) }, { body: { success: true } },
+            { body: market }, failedResponse, { body: page(['claim-a']) }, { body: claimResult(['claim-a']) },
             { body: market }, { body: { success: true } }, { body: page([]) },
         ])
         const log = vi.fn()
@@ -487,13 +490,47 @@ describe('prediction running statistics', () => {
         const totals = statistics()
         const log = vi.fn()
         api.getClaimableMarketIds = vi.fn(async () => ['claim-a', 'claim-b'])
-        api.claim = vi.fn().mockRejectedValueOnce(new Error('claim failed')).mockResolvedValueOnce(undefined)
+        api.claim = vi.fn().mockRejectedValueOnce(new Error('claim failed')).mockResolvedValueOnce(claimResult(['claim-a', 'claim-b']))
         expect(await runCycle(config(), firstSlug, api, new AbortController().signal, log, totals)).toBe(false)
         expect(totals.successfulOrders).toBe(1)
         expect(totals.claimedMarketIds.size).toBe(0)
         expect(log.mock.calls.some(([message]) => String(message).startsWith('累计统计：'))).toBe(false)
         expect(await runCycle(config(), 'btc-updown-5m-1791788100', api, new AbortController().signal, log, totals)).toBe(true)
         expect(log).toHaveBeenLastCalledWith('累计统计：累计下单 2 笔，累计领取 2 个市场，累计下单失败 0 笔')
+    })
+
+    it('claims up to 20 markets per batch and counts only the IDs the server accepted', async () => {
+        const marketIds = Array.from({ length: 22 }, (_, index) => `market-${index + 1}`)
+        const firstBatch = marketIds.slice(0, 20)
+        const lastBatch = marketIds.slice(20)
+        const { api, calls, controller } = mockApi([
+            { body: market }, { body: { success: true } }, { body: page(marketIds) },
+            { body: claimResult(firstBatch.slice(1), [{ marketId: firstBatch[0], reason: 'already in flight' }]) },
+            { body: claimResult([], lastBatch.map(marketId => ({ marketId, reason: 'no eligible position' }))) },
+        ])
+        const totals = statistics()
+        const log = vi.fn()
+        expect(await runCycle(config(), firstSlug, api, controller.signal, log, totals)).toBe(true)
+        const claims = calls.filter(({ url }) => url.pathname.endsWith('/createClaimOrders'))
+        expect(claims.map(({ init }) => JSON.parse(init.body as string))).toEqual([
+            { walletId: 'wallet-id', marketIds: firstBatch }, { walletId: 'wallet-id', marketIds: lastBatch },
+        ])
+        expect(totals.claimedMarketIds).toEqual(new Set(firstBatch.slice(1)))
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('already in flight'))
+        expect(log).not.toHaveBeenCalledWith(expect.stringContaining('领取订单创建成功：2 个市场'))
+    })
+
+    it('retains accepted claims and stops later batches if a claim request fails', async () => {
+        const marketIds = Array.from({ length: 41 }, (_, index) => `market-${index + 1}`)
+        const firstBatch = marketIds.slice(0, 20)
+        const { api, calls, controller } = mockApi([
+            { body: market }, { body: { success: true } }, { body: page(marketIds) },
+            { body: claimResult(firstBatch) }, { body: { message: 'gateway timeout' }, status: 504 },
+        ])
+        const totals = statistics()
+        expect(await runCycle(config(), firstSlug, api, controller.signal, vi.fn(), totals)).toBe(false)
+        expect(calls.filter(({ url }) => url.pathname.endsWith('/createClaimOrders'))).toHaveLength(2)
+        expect(totals.claimedMarketIds).toEqual(new Set(firstBatch))
     })
 
     it('does not assign an order number when market lookup fails, while still counting successful claims', async () => {
@@ -523,7 +560,7 @@ describe('prediction running statistics', () => {
         const options = config({ email: 'account@example.invalid', password: 'test-password' })
         const { api, calls, controller } = mockApi([
             { body: market }, { body: {}, status: 401 }, { body: { accessToken: 'new-token' } },
-            { body: { success: true } }, { body: page(['claim-a']) }, { body: { success: true } },
+            { body: { success: true } }, { body: page(['claim-a']) }, { body: claimResult(['claim-a']) },
         ], options)
         const totals = statistics()
         const log = vi.fn()

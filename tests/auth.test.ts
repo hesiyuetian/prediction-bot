@@ -83,7 +83,8 @@ describe('automatic login after 401', () => {
     })
 
     it.each(['split', 'claim'] as const)('replays the rejected %s POST once with identical payload', async method => {
-        const { api, calls } = mockApi([{ body: {}, status: 401 }, { body: { accessToken: 'new-token' } }, { body: { success: true } }])
+        const body = method === 'split' ? { success: true } : { success: true, submittedMarketIds: ['market-a', 'market-b'], skipped: [] }
+        const { api, calls } = mockApi([{ body: {}, status: 401 }, { body: { accessToken: 'new-token' } }, { body }])
         if (method === 'split') await api.split('market-id')
         else await api.claim(['market-a', 'market-b'])
         expect(calls).toHaveLength(3)

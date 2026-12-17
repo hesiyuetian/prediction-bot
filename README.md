@@ -96,7 +96,7 @@ pnpm start \
 1. GET `prediction/getMarketDetail?slug=...`，读取市场 `id`，解析两个字符串形式的 `clobTokenIds`，保留长 ID 精度。
 2. POST `prediction/createSplitOrders`：`{ marketId: id, walletIds: [walletId], amount, createStopOrder: true, stopPrice }`。接口参数没有 `clobTokenIds` 字段，所以它们仅用于校验及日志。
 3. GET `prediction/getClaimableMarkets?projectId=...&page=1&limit=200`，读完所有页，去重市场 ID。
-4. 有可领取市场时 POST `prediction/createWalletClaimOrders`：`{ marketIds, walletId }`。领取范围为接口返回的所有可领取市场；没有市场则跳过。
+4. 有可领取市场时串行 POST `prediction/createClaimOrders`，每批最多 20 个市场，请求体为 `{ marketIds, walletId }`。累计领取按返回的 `submittedMarketIds` 统计，`skipped` 中的市场会记录跳过原因。某批请求失败后，后续批次留到下一轮重新查询。
 
 两个 POST 都必须返回 `success: true`；`false` 或缺失均报错。创建成功表示服务端已接受订单，不代表链上已经成交或领取完成。
 

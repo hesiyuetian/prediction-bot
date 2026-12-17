@@ -2,6 +2,14 @@ import type { PredictionConfig } from './config.ts'
 import { createAuthenticatedRequest } from './auth.ts'
 export { AuthorizationError, formatError, redact } from './auth.ts'
 
+export const CLAIM_ORDERS_PATH = 'createClaimOrders'
+export const MAX_CLAIM_MARKETS_PER_BATCH = 20
+
+type ClaimResult = {
+    submittedMarketIds: string[]
+    skipped: Array<{ marketId: string; reason: string }>
+}
+
 /** 使用原始接口响应；不依赖浏览器的 localStorage 或刷新 token 拦截器。 */
 export function createPredictionApi(config: PredictionConfig, signal: AbortSignal, fetcher: typeof fetch = fetch,
     log: (message: string) => void = () => {}) {
@@ -40,8 +48,14 @@ export function createPredictionApi(config: PredictionConfig, signal: AbortSigna
             }
             return [...marketIds]
         },
-        async claim(marketIds: string[]) {
-            await request('createWalletClaimOrders', { marketIds, walletId: config.walletId })
+        async claim(marketIds: string[]): Promise<ClaimResult> {
+            const { submittedMarketIds, skipped } = await request(CLAIM_ORDERS_PATH, { marketIds, walletId: config.walletId })
+            const requestedIds = new Set(marketIds)
+            if (!Array.isArray(submittedMarketIds) || !submittedMarketIds.every(id => requestedIds.has(id))
+                || !Array.isArray(skipped) || !skipped.every(item => requestedIds.has(item?.marketId) && typeof item?.reason === 'string')) {
+                throw new Error(`${CLAIM_ORDERS_PATH} 的领取结果格式错误，订单结果可能未知`)
+            }
+            return { submittedMarketIds, skipped }
         },
     }
 }
